@@ -7,6 +7,15 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.10.0
+      # Paid Groq keys (higher rate limits) — set values in the Render dashboard.
+      - key: GROQ_API_KEY_1pd
+        sync: false
+      - key: GROQ_API_KEY_2pd
+        sync: false
+      - key: GROQ_API_KEY_3pd
+        sync: false
+      - key: GROQ_API_KEY_4pd
+        sync: false
       - key: GROQ_API_KEY_1
         sync: false
       - key: GROQ_API_KEY_2
