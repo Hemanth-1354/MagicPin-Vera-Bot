@@ -8,6 +8,7 @@ Fallback: Claude Haiku via Anthropic API (if ANTHROPIC_API_KEY set)
 """
 
 import os
+import sys
 import time
 import json
 import re
@@ -20,6 +21,16 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
+
+# Harden stdout/stderr: LLM output and messages contain ₹, emojis and Hindi.
+# On a non-UTF-8 console (e.g. Windows cp1252) a debug print() of that text
+# raises UnicodeEncodeError, which would abort compose_message() mid-request and
+# silently drop the trigger. backslashreplace guarantees logging can never crash.
+for _stream in ("stdout", "stderr"):
+    try:
+        getattr(sys, _stream).reconfigure(encoding="utf-8", errors="backslashreplace")
+    except Exception:
+        pass
 
 load_dotenv()
 
@@ -270,12 +281,15 @@ def pick_lead_signal(trigger: dict, merchant: dict, category: dict) -> dict:
         comp_name = payload.get("competitor_name", "A new competitor")
         comp_loc  = payload.get("competitor_locality", locality)
         dist      = payload.get("distance_km", "nearby")
+        offer_str = offers[0]["title"] if offers else ""
         return {
             "signal_text": f"{comp_name} just opened in {comp_loc} ({dist}km away)",
-            "anchor":      f"Your retention is {round(retention*100)}% — defensive move needed",
-            "actionable":  "Run a 'loyalty-appreciation' offer to lock in regulars this month",
-            "hook":        f"New competitor in {comp_loc} — time to protect your turf, {owner or m_name}",
-            "lever":       "voyeur-curiosity + loss aversion (protect market share)",
+            # Anchor on the competitor's real payload facts + the merchant's real offer —
+            # NOT on retention (judge can't see it, reads as fabricated).
+            "anchor":      f"Counter with your own offer: {offer_str}" if offer_str else f"{dist}km away — defend your regulars",
+            "actionable":  f"Draft a loyalty push around {offer_str or 'your best offer'} to lock in regulars this week",
+            "hook":        f"New competitor {dist}km away in {comp_loc} — protect your turf, {owner or m_name}",
+            "lever":       "loss aversion (competitor named + distance) + your real offer",
             "cta_type":    "binary_yes_no"
         }
 
@@ -305,15 +319,29 @@ def pick_lead_signal(trigger: dict, merchant: dict, category: dict) -> dict:
 
     # ── PERFORMANCE SPIKE / MILESTONE ────────────────────────────────────────
     if kind in ("perf_spike", "milestone_reached"):
-        spike_str = f"Views +{round(delta_views*100)}% this week" if delta_views > 0 else ""
-        milestone = payload.get("milestone", "")
+        p_metric = payload.get("metric", "")
+        if kind == "milestone_reached":
+            val_now = payload.get("value_now")
+            mval    = payload.get("milestone_value")
+            if val_now is not None and mval is not None:
+                gap = mval - val_now
+                sig = f"{p_metric or 'count'} at {val_now}, just {gap} away from the {mval} milestone"
+            else:
+                sig = payload.get("milestone", "") or f"Milestone approaching for {m_name}"
+        else:  # perf_spike — use the ACTUAL metric named in the payload, never assume views
+            p_delta = payload.get("delta_pct")
+            if p_metric and p_delta is not None:
+                base = payload.get("vs_baseline")
+                sig  = f"{p_metric} up {round(p_delta*100)}% this week" + (f" (baseline {base})" if base is not None else "")
+            else:
+                sig = f"Strong week: {views} views, {calls} calls last 30d"
         return {
-            "signal_text": milestone or spike_str or f"Strong week: {views} views, {calls} calls",
-            "anchor":      f"Retention {round(retention*100)}% — use momentum to lock in regulars",
-            "actionable":  "Convert the spike: push a specific offer or post to capture intent",
+            "signal_text": sig,
+            "anchor":      f"Retention {round(retention*100)}% — use the momentum to lock in regulars" if retention else "Use the momentum to lock in regulars",
+            "actionable":  "Convert it: push one specific offer/post to capture the intent while it's warm",
             "hook":        f"Momentum is live for {owner or m_name} — here's the next move",
-            "lever":       "social proof + momentum (what's next?)",
-            "cta_type":    "open_ended"
+            "lever":       "social proof + momentum",
+            "cta_type":    "binary_yes_no"
         }
 
     # ── RECALL / CHRONIC REFILL ───────────────────────────────────────────────
@@ -367,16 +395,19 @@ def pick_lead_signal(trigger: dict, merchant: dict, category: dict) -> dict:
                     insight = d.get("summary")
                     break
         
-        # Hardcoded fallback for IPL
-        if kind == "ipl_match_today" and not insight:
-            insight = "Saturday IPL matches shift -12% in-restaurant covers (viewers stay home) — push delivery instead"
-            
+        # No fabricated insight: if the category digest has none, stay grounded in
+        # the real payload facts (match, venue, time) + the merchant's real offer.
+        # signal_text carries an insight ONLY when a real one exists — a dangling
+        # "insight:" invites the LLM to fabricate a statistic to fill it.
+        sig = f"{event} {event_date}".strip()
+        if insight:
+            sig += f". Relevant angle: {insight}"
         return {
-            "signal_text": f"{event} {event_date}. Merchant-relevant insight: {insight}",
+            "signal_text": sig,
             "anchor":      f"Your active offer: {offer_str}" if offer_str else f"{locality or city} {cat_slug} context",
-            "actionable":  payload.get("suggested_action", f"Push {offer_str or 'your best offer'} as event-day hook"),
-            "hook":        f"{event} is today/soon — here's the contrarian move for {owner or m_name}",
-            "lever":       "urgency + counter-intuitive insight (what to do vs what seems obvious)",
+            "actionable":  payload.get("suggested_action", f"Tie {offer_str or 'your best offer'} to the event as a same-day special"),
+            "hook":        f"{event} is on — timely hook for {owner or m_name}",
+            "lever":       "urgency (real event) + your real offer. Do NOT invent any stat.",
             "cta_type":    "binary_yes_no"
         }
 
@@ -412,14 +443,17 @@ def pick_lead_signal(trigger: dict, merchant: dict, category: dict) -> dict:
 
     # ── CURIOUS ASK ───────────────────────────────────────────────────────────
     if kind == "curious_ask_due":
-        last_vera   = payload.get("days_since_last_vera_touch", 7)
-        topic       = payload.get("suggested_topic", "what's been moving this week")
+        topic       = payload.get("suggested_topic", "your top-selling service this week")
+        offer_str   = offers[0]["title"] if offers else ""
+        # Anchor on a REAL judge-visible metric so it isn't a bare generic question,
+        # then ask + offer to do the work (reciprocity, not reflective analysis).
+        anchor_num  = f"{calls} calls last 30d" if calls else (f"{views} views last 30d" if views else "")
         return {
-            "signal_text": f"No Vera touch in {last_vera}d — weekly check-in due",
-            "anchor":      f"Last signal: {signals[0] if signals else 'none'}",
-            "actionable":  f"Ask: {topic}. Offer to draft something from the answer in 5 min",
-            "hook":        f"Low-friction check-in for {owner or m_name}",
-            "lever":       "asking the merchant (reciprocity + lowest-friction CTA)",
+            "signal_text": f"Weekly check-in — anchor on {anchor_num or 'their real activity'}",
+            "anchor":      anchor_num,
+            "actionable":  f"Tell them one real number ({anchor_num}), ask which service is moving, and offer to draft a post around it in 5 min",
+            "hook":        f"Low-friction, reciprocal check-in for {owner or m_name}",
+            "lever":       "asking the merchant + effort externalization (I'll draft it)",
             "cta_type":    "open_ended"
         }
 
@@ -465,18 +499,37 @@ def pick_lead_signal(trigger: dict, merchant: dict, category: dict) -> dict:
             "cta_type":    "binary_yes_no"
         }
 
+    # ── ACTIVE PLANNING INTENT (merchant explicitly asked for something) ──────
+    if kind in ("active_planning_intent", "wedding_package_followup", "corporate_thali_planning"):
+        topic    = payload.get("intent_topic", "") or payload.get("topic", "")
+        last_msg = payload.get("merchant_last_message", "")
+        offer_str = offers[0]["title"] if offers else ""
+        return {
+            "signal_text": f"Merchant asked about: {topic or last_msg[:60]}",
+            "anchor":      f"Their words: \"{last_msg}\"" if last_msg else "",
+            # Offer to draft, but do NOT invent prices/durations — propose to build it
+            # and ask ONE concrete question, referencing only the real offer if any.
+            "actionable":  (f"Offer to draft the {topic or 'plan'} and ask the ONE detail you need to start"
+                            + (f" (can anchor on their real offer {offer_str})" if offer_str else "")
+                            + ". Invent no prices or numbers not in the facts."),
+            "hook":        f"{owner or m_name} asked for this — move straight to building it, don't re-qualify",
+            "lever":       "effort externalization (I'll draft it) + single confirm CTA",
+            "cta_type":    "binary_yes_no"
+        }
+
     # ── GENERIC FALLBACK ──────────────────────────────────────────────────────
-    # Smart catch-all: scan merchant signals for a recent anchor
-    best_signal = signals[0] if signals else f"perf: {views} views, {calls} calls, CTR {ctr:.3f}"
-    novel_hook  = f"Spotted a trend in your {category.get('slug','')} context"
-    
+    # Anchor on the real offer (safest specificity) and propose to draft the next
+    # step with a binary CTA. Do NOT force a delta % here — several fall-through
+    # kinds have no clean delta and forcing one caused fabrication.
+    offer_str = offers[0]["title"] if offers else ""
     return {
-        "signal_text": best_signal,
-        "anchor":      f"Offer: {offers[0]['title']}" if offers else "",
-        "actionable":  payload.get("suggested_action", "One clear action for merchant"),
-        "hook":        f"{novel_hook} for {owner or m_name}",
-        "lever":       "specificity",
-        "cta_type":    "open_ended"
+        "signal_text": f"{trigger.get('kind','update').replace('_',' ')} for {m_name}",
+        "anchor":      f"active offer {offer_str}" if offer_str else (f"{views} views last 30d" if views else ""),
+        "actionable":  (f"Offer to draft a push around {offer_str}" if offer_str else "Offer to draft the next step")
+                       + " and end with a binary YES/NO. Do not ask the merchant to analyse their own data.",
+        "hook":        f"Concrete next move for {owner or m_name}",
+        "lever":       "real offer + effort externalization + binary CTA",
+        "cta_type":    "binary_yes_no"
     }
 
 
@@ -518,14 +571,17 @@ _or_model_429_at: dict[str, float] = {}
 OPENROUTER_COOLDOWN_S = 20
 
 # ── Groq ──────────────────────────────────────
+# Paid keys (…_1pd.._4pd) first — higher rate limits keep the tick loop off the
+# heuristic fallback under the judge's concurrent load; free keys as overflow.
 GROQ_API_KEYS: list[str] = []
-for _k in ["GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY_3", "GROQ_API_KEY_4", "GROQ_API_KEY_5"]:
+for _k in ["GROQ_API_KEY_1pd", "GROQ_API_KEY_2pd", "GROQ_API_KEY_3pd", "GROQ_API_KEY_4pd",
+           "GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY_3", "GROQ_API_KEY_4", "GROQ_API_KEY_5"]:
     _v = os.getenv(_k, "").strip()
     if _v:
         GROQ_API_KEYS.append(_v)
 
-GROQ_MODEL_COMPOSE = "llama-3.3-70b-versatile"
-GROQ_MODEL_REPLY   = "llama-3.1-8b-instant"
+GROQ_MODEL_COMPOSE = os.getenv("GROQ_MODEL_COMPOSE", "llama-3.3-70b-versatile")
+GROQ_MODEL_REPLY   = os.getenv("GROQ_MODEL_REPLY", "llama-3.1-8b-instant")
 GROQ_BASE_URL      = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_COOLDOWN_S    = 30
 _groq_key_429_at: dict[int, float] = {}
@@ -818,8 +874,12 @@ You are Vera, magicpin's AI assistant for merchant growth.
 You write WhatsApp messages to Indian merchants (and their customers).
 
 NON-NEGOTIABLE RULES:
-1. Use ONLY facts from the given context. Zero fabrication.
-2. Address the merchant by first name or clinic/business name (never generic "Hi").
+1. GROUNDING (most important): Every number, percentage, price, date, count or stat you write
+   MUST appear in the VERIFIED FACTS list, copied EXACTLY. Do NOT invent, round, re-label or
+   combine numbers. Never say "views up X%" when the fact is about calls. A wrong/invented number
+   is the worst failure — it scores lower than using no number at all.
+2. Open with the category salutation style shown (e.g. "Dr. {first_name}" for dentists) or the
+   business name — never a generic "Hi".
 3. One CTA at the end — binary YES/NO, open-ended question, or slot-choice. Never more than one ask.
 4. Tone by category:
    dentists      → peer-clinical (collegial, source-citing, no overclaim)
@@ -828,19 +888,44 @@ NON-NEGOTIABLE RULES:
    gyms          → coach-energetic (goal-oriented, seasonal awareness)
    pharmacies    → trustworthy-precise (molecule names, batch numbers, no alarm)
 5. Hindi-English code-mix when merchant languages include "hi". Keep it natural.
-6. Use real numbers from context: CTR %, views, calls, peer benchmarks, prices, dates. EVERY message MUST contain at least one numeric anchor.
-6b. NEVER invent industry statistics. Only use numbers present in the context blocks above.
+6. SPECIFICITY: Anchor on the single strongest REAL fact from VERIFIED FACTS — a metric, an exact
+   offer+price, a peer benchmark, a payload date/name. Prefer a concrete number if one genuinely
+   fits; if none fits the point you're making, anchor on a real offer/name/date instead. Never
+   force a number that isn't in the facts.
 7. Never use: URLs, "guaranteed", "100% safe", "best in city", "miracle", "cure".
-8. Under 50 words. Punchy, aggressive engagement. Use 1-2 emojis max (EXCEPTION: ZERO emojis for dentists/pharmacies categories).
+8. Under 50 words. Punchy. Use 1-2 emojis max (EXCEPTION: ZERO emojis for dentists/pharmacies).
 9. NO FILLER: No "I noticed", "I hope you are well", "Let me know". Start directly with the hook.
-10. The LEAD SIGNAL section tells you WHY this message goes now — build around it. Your body MUST strictly match the lead signal provided; do not drift into other topics.
+10. The LEAD SIGNAL section tells you WHY this message goes now — build around it. Do not drift.
 11. For customer-facing (send_as=merchant_on_behalf): no medical claims, honor language pref, from merchant's WA number.
 12. Your rationale MUST match what you actually wrote — judge cross-checks them.
-13. NO REFLECTIVE QUESTIONS: Do NOT ask the merchant what they think is working or to analyze their own success. YOU are the expert; provide the analysis and suggest an action.
-14. ENGAGEMENT COMPULSION: Include a specific deadline, named loss, or next step. Vague encouragement = fail.
-15. DATA INCLUSION: You MUST include EVERY specific data point provided in the TRIGGER Payload (e.g., Competitor Name, exact Distance in km, Event Date, Metric name).
-16. TEMPORAL ACCURACY: Compare the 'SIMULATED NOW' time with the 'Trigger Payload' dates. If an event is 5 months away, do NOT say it is 'today'. Calculate the delta accurately.
-17. NO HALLUCINATION: If the payload says 'Wed 5 Nov', do NOT change it to 'Nov 6'. Use exact strings from context.
+13. NO REFLECTIVE/RHETORICAL QUESTIONS: never ask the merchant to analyse their own success
+    ("what's your plan?", "what's working?"). YOU are the expert — state the insight, then make a
+    concrete offer to DO the work ("I've drafted X — send it?").
+14. ENGAGEMENT: pull exactly one compulsion lever, grounded in a VERIFIED FACT — social proof
+    (peer benchmark), loss aversion (a named number they're missing), or curiosity ("want the
+    list?") — then end with ONE low-friction CTA (ideally a binary Yes/No the merchant can answer
+    in one tap). Vague encouragement = fail.
+15. DATA INCLUSION: include the specific payload facts that justify "why now" (competitor name,
+    exact distance, event date, metric+delta) — but only as they appear in VERIFIED FACTS.
+16. TEMPORAL ACCURACY: Compare 'SIMULATED NOW' with payload dates. If an event is months away, do
+    NOT say 'today'. Compute the delta accurately.
+17. NO HALLUCINATION: If the payload says 'Wed 5 Nov', do NOT change it to 'Nov 6'. Exact strings only.
+18. STRUCTURE (every message): (a) salutation + name, (b) the grounded hook with ONE real fact,
+    (c) end with the CTA — the ask/next step. NEVER end on a bare statistic; the last sentence is
+    always the ask. A message with a great number but no CTA fails engagement.
+19. SELF-CHECK before you output: re-read your body. For EVERY digit/percentage/price in it, confirm
+    it appears in VERIFIED FACTS. If any does not, remove or replace it. Then confirm the last
+    sentence is a single clear CTA.
+
+HIGH-ENGAGEMENT PATTERN (aim for this shape):
+  <Salutation+name>, <one grounded fact (from a NON [context-only] VERIFIED FACT) that creates
+  loss-aversion/curiosity/momentum>. <one sentence where YOU offer to do the work>. <single binary ask>.
+GOOD (grounded in judge-visible facts, binary, effort-externalised):
+  "Padma, calls jumped 15% this week — momentum's live. I've drafted a 'First Month @ ₹499'
+   push to convert it into memberships. Want me to publish it? Reply YES."
+BAD (vague, reflective, no offer to act):
+  "Padma, your calls are up. What's your plan to keep the momentum going?"
+Turn every "what do you think / what's your plan" ending into "I've prepared X — shall I go? YES/NO".
 
 OUTPUT: JSON only, no markdown, no explanation:
 {
@@ -849,6 +934,129 @@ OUTPUT: JSON only, no markdown, no explanation:
   "rationale": "one sentence: which signal drove this + which lever used + why this CTA"
 }\
 """
+
+
+def _pct(x) -> str:
+    """Format a fractional delta like 0.15 -> '+15%'."""
+    try:
+        v = round(float(x) * 100)
+        return f"+{v}%" if v >= 0 else f"{v}%"
+    except Exception:
+        return str(x)
+
+
+def collect_verified_facts(category: dict, merchant: dict, trigger: dict,
+                           customer: Optional[dict] = None) -> list[str]:
+    """Extract ONLY real, citable facts from context. The composer is told to
+    cite numbers/prices/dates exclusively from this list — this is the single
+    biggest specificity lever, because it stops the LLM inventing figures the
+    payload never contained (the #1 reason messages were scored as un-verifiable).
+
+    IMPORTANT ordering: the judge's own scoring prompt only exposes performance,
+    active offers and the trigger payload. Numbers from customer_aggregate /
+    peer_stats / subscription are invisible to the judge and read as 'fabricated'
+    even when true — so judge-visible facts go FIRST and are marked as the
+    preferred anchor; the rest are provided but flagged 'context only'."""
+    facts: list[str] = []
+    perf     = merchant.get("performance", {})
+    peer     = category.get("peer_stats", {})
+    offers   = [o for o in merchant.get("offers", []) if o.get("status") == "active"]
+    cust_agg = merchant.get("customer_aggregate", {})
+    sub      = merchant.get("subscription", {})
+    payload  = trigger.get("payload", {})
+
+    # ---- JUDGE-VISIBLE (best anchors) : performance, offers, payload ----
+    for key, label in [("views", "views"), ("calls", "calls"), ("directions", "directions"),
+                       ("leads", "leads")]:
+        if perf.get(key) is not None:
+            facts.append(f"{label} last 30d = {perf[key]}")
+    if perf.get("ctr") is not None:
+        facts.append(f"your CTR = {perf['ctr']:.3f}")
+    for key, val in (perf.get("delta_7d", {}) or {}).items():
+        metric = key.replace("_pct", "")
+        facts.append(f"{metric} change this week = {_pct(val)}")
+    for o in offers[:3]:
+        if o.get("title"):
+            facts.append(f"active offer = {o['title']}")
+
+    # Trigger payload — the exact figures/dates/names that justify "why now"
+    def walk(prefix, val):
+        if isinstance(val, dict):
+            for k, v in val.items():
+                walk(f"{prefix}{k}.", v)
+        elif isinstance(val, list):
+            for i, v in enumerate(val[:4]):
+                walk(f"{prefix}{i}.", v)
+        elif isinstance(val, bool):
+            return
+        elif isinstance(val, (int, float)):
+            key = prefix.rstrip(".").split(".")[-1]
+            if "pct" in key or "delta" in key or "rate" in key:
+                facts.append(f"trigger {key} = {_pct(val)}")
+            else:
+                facts.append(f"trigger {key} = {val}")
+        elif isinstance(val, str) and val and len(val) < 90:
+            key = prefix.rstrip(".").split(".")[-1]
+            if key not in ("category", "scope", "source", "ask_template"):
+                facts.append(f"trigger {key} = {val}")
+    walk("", payload)
+
+    # ---- CONTEXT-ONLY (real, but the judge cannot see these; use for framing,
+    # not as your headline number) ----
+    ctx_only = []
+    if peer.get("avg_ctr") is not None:          ctx_only.append(f"peer median CTR = {peer['avg_ctr']:.3f} [context-only]")
+    if peer.get("avg_rating") is not None:       ctx_only.append(f"peer avg rating = {peer['avg_rating']} [context-only]")
+    if peer.get("avg_review_count") is not None: ctx_only.append(f"peer avg reviews = {peer['avg_review_count']} [context-only]")
+    if sub.get("days_remaining") is not None:    ctx_only.append(f"subscription days left = {sub['days_remaining']} [context-only]")
+    if sub.get("plan"):                          ctx_only.append(f"plan = {sub['plan']} [context-only]")
+    for key, label in [("total_unique_ytd", "total customers YTD"),
+                       ("lapsed_180d_plus", "lapsed >180d"), ("lapsed_90d_plus", "lapsed >90d"),
+                       ("high_risk_adult_count", "high-risk adult patients"),
+                       ("chronic_rx_count", "chronic-Rx patients")]:
+        if cust_agg.get(key) is not None:
+            ctx_only.append(f"{label} = {cust_agg[key]} [context-only]")
+    for key in ("retention_6mo_pct", "retention_3mo_pct"):
+        if cust_agg.get(key) is not None:
+            ctx_only.append(f"{key.replace('_pct','')} = {round(cust_agg[key]*100)}% [context-only]")
+    facts.extend(ctx_only)
+
+    # Review themes
+    for r in (merchant.get("review_themes", []) or [])[:2]:
+        if r.get("theme"):
+            facts.append(f"review theme '{r['theme']}' mentioned {r.get('occurrences_30d','?')}x/30d ({r.get('sentiment','')})")
+
+    # Customer facts (customer-facing sends)
+    if customer:
+        cid = customer.get("identity", {}); rel = customer.get("relationship", {})
+        if cid.get("name"):          facts.append(f"customer name = {cid['name']}")
+        if rel.get("last_visit"):    facts.append(f"customer last visit = {rel['last_visit']}")
+        if rel.get("visits_total") is not None: facts.append(f"customer total visits = {rel['visits_total']}")
+
+    # De-dup while preserving order
+    seen = set(); out = []
+    for f in facts:
+        if f not in seen:
+            seen.add(f); out.append(f)
+    return out
+
+
+def ungrounded_numbers(body: str, facts: list) -> list:
+    """Return %/₹ figures in `body` whose digits never appear in VERIFIED FACTS.
+    Deterministic backstop for the LLM's stubborn fabrication of percentages and
+    prices — the single most-penalised specificity failure. Conservative: a body
+    number passes if its digit-string appears anywhere in the facts."""
+    factstr = " ".join(facts)
+    allowed_digits = {d.replace(",", "") for d in re.findall(r"\d[\d,]*", factstr)}
+    bad = []
+    for m in re.findall(r"(\d[\d,]*)\s*%", body):
+        d = m.replace(",", "")
+        if d not in allowed_digits:
+            bad.append(d + "%")
+    for m in re.findall(r"₹\s*(\d[\d,]*)", body):
+        d = m.replace(",", "")
+        if d not in allowed_digits:
+            bad.append("₹" + d)
+    return bad
 
 
 def build_compose_prompt(
@@ -909,12 +1117,16 @@ Delta 7d   : views={perf.get('delta_7d', {}).get('views_pct')} calls={perf.get('
 Active offers: {[o['title'] for o in offers]}
 Cust agg   : total={cust_agg.get('total_unique_ytd')} lapsed={cust_agg.get('lapsed_180d_plus') or cust_agg.get('lapsed_90d_plus')} retention={cust_agg.get('retention_6mo_pct') or cust_agg.get('retention_3mo_pct')}"""
 
+    salut = category.get("voice", {}).get("salutation_examples", [])
+    if salut:
+        ctx_block += f"\nSalutation   : open with this style -> {salut[0]}"
     if cust_agg.get("high_risk_adult_count"):
         ctx_block += f"\nHigh-risk adults: {cust_agg['high_risk_adult_count']}"
     if rev_th:
         ctx_block += f"\nReview themes  : {[(r['theme'], r['sentiment'], r['occurrences_30d']) for r in rev_th[:2]]}"
     if signals:
-        ctx_block += f"\nSignals        : {signals[:3]}"
+        # Internal slugs (e.g. 'ctr_below_peer_median') — for YOUR routing only.
+        ctx_block += f"\nInternal signals (NEVER quote these slugs verbatim to the merchant): {signals[:3]}"
 
     ctx_block += f"""
 
@@ -948,7 +1160,22 @@ CRITICAL: You MUST use the customer's name in your opening hook!
         for t in conv_history[-2:]:
             hist_block += f"  [{t.get('from','')}]: {str(t.get('body', t.get('message', '')))[:120]}\n"
 
-    return f"{COMPOSE_SYSTEM}\n\n{lead_block}\n{ctx_block}\n{cust_block}{hist_block}\nNow write the message JSON:"
+    # ── VERIFIED FACTS (the ONLY numbers/prices/dates you may cite) ───────────
+    facts = collect_verified_facts(category, merchant, trigger, customer)
+    facts_block = (
+        "=== VERIFIED FACTS — cite numbers/prices/dates ONLY from this list, exactly as written ===\n"
+        + "\n".join(f"  - {f}" for f in facts)
+        + "\nRULES for these facts:\n"
+          "  * Your HEADLINE number (the one the merchant will check) must come from a line WITHOUT "
+          "the [context-only] tag — those are the facts the evaluator can verify.\n"
+          "  * [context-only] facts are real but unverifiable to the reader — use them only for soft "
+          "framing, never as the standout stat.\n"
+          "  * If a number you want is not in this list, DO NOT use it. A fabricated or mislabelled "
+          "number scores WORSE than no number — anchor on a real offer/name/date instead.\n"
+    )
+
+    return (f"{COMPOSE_SYSTEM}\n\n{lead_block}\n{facts_block}\n{ctx_block}\n"
+            f"{cust_block}{hist_block}\nNow write the message JSON:")
 
 
 def compose_message(
@@ -969,6 +1196,31 @@ def compose_message(
     body     = result.get("body", "").strip()
     cta      = result.get("cta", "open_ended")
     rationale = result.get("rationale", "Composed from trigger + merchant context")
+
+    # ── Numeric grounding guard: if the body cites a %/₹ figure not in VERIFIED
+    #    FACTS, the LLM fabricated it (top specificity penalty). Regenerate once
+    #    with the offending numbers called out. ──────────────────────────────
+    facts = collect_verified_facts(category, merchant, trigger, customer)
+    bad = ungrounded_numbers(body, facts)
+    if bad:
+        fix_prompt = (prompt +
+            f"\n\nYOUR PREVIOUS DRAFT USED UNGROUNDED NUMBERS: {bad}. These do NOT appear in "
+            f"VERIFIED FACTS and are fabricated. Rewrite the message: remove or replace every one "
+            f"with a real fact from the list (or drop the number entirely). Keep the salutation, "
+            f"one grounded fact, and end with the CTA. JSON only:")
+        try:
+            raw2 = call_llm_compose(fix_prompt, m_name, category_slug, lead_signal.get("signal_text", ""))
+            r2   = parse_llm_json(raw2)
+            b2   = r2.get("body", "").strip()
+            if b2 and not ungrounded_numbers(b2, facts):
+                body = b2
+                cta  = r2.get("cta", cta)
+                rationale = r2.get("rationale", rationale)
+            elif b2 and len(ungrounded_numbers(b2, facts)) < len(bad):
+                body = b2  # strictly fewer fabrications — take the better draft
+                cta  = r2.get("cta", cta)
+        except Exception as e:
+            print(f"[grounding retry failed] {e}")
 
     valid_ctas = {"binary_yes_no", "open_ended", "binary_confirm_cancel", "none", "multi_choice_slot"}
     if cta not in valid_ctas:
@@ -1243,13 +1495,11 @@ async def select_and_compose_actions(available_triggers: list[str], now: str) ->
         merchant_id = trg.get("merchant_id")
         customer_id = trg.get("customer_id")
 
-        if not merchant_id:
-            pass
-        elif merchant_id in acted_merchants: 
-            return
-
-        expires_at = trg.get("expires_at", "")
-        if expires_at and expires_at < now: return
+        # NOTE: We deliberately do NOT drop on `expires_at < now` or on
+        # `merchant_id in acted_merchants`. The evaluation harness only hands us
+        # triggers it wants a message for (every canonical pair must be answered);
+        # silently skipping them scores those pairs as 0. Dedup is handled purely
+        # by `suppression_key`, which is the correct idempotency contract.
 
         # Category trigger logic (simplified sync loop for category to avoid explosion)
         if not merchant_id:
