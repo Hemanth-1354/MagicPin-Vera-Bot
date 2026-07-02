@@ -641,16 +641,6 @@ for _k in ["GROQ_API_KEY_1pd", "GROQ_API_KEY_2pd", "GROQ_API_KEY_3pd", "GROQ_API
 GROQ_MODEL_COMPOSE = os.getenv("GROQ_MODEL_COMPOSE", "llama-3.3-70b-versatile")
 GROQ_MODEL_REPLY   = os.getenv("GROQ_MODEL_REPLY", "llama-3.1-8b-instant")
 
-# Best-of-N candidate generation (paid Groq keys → run several in parallel and
-# keep the highest-quality, grounded draft). Two strong composers at two temps.
-# The bake-off ranked: llama-4-scout-17b ≈ llama-3.3-70b >> gpt-oss/qwen (format).
-COMPOSE_CANDIDATES = [
-    ("meta-llama/llama-4-scout-17b-16e-instruct", 0.2),
-    ("llama-3.3-70b-versatile",                    0.2),
-    ("meta-llama/llama-4-scout-17b-16e-instruct", 0.6),
-    ("llama-3.3-70b-versatile",                    0.6),
-]
-COMPOSE_N = int(os.getenv("COMPOSE_N", "4"))
 GROQ_BASE_URL      = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_COOLDOWN_S    = 30
 _groq_key_429_at: dict[int, float] = {}
