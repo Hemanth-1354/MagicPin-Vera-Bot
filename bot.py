@@ -139,6 +139,12 @@ def detect_auto_reply(message: str) -> bool:
         "aapki madad ke liye shukriya, lekin main ek automated",
         "this is an automated",
         "auto-reply",
+        # out-of-office / away family
+        "out of office", "out of the office", "away from my desk", "away from office",
+        "currently away", "currently unavailable", "on vacation", "on holiday",
+        "on leave", "outside business hours", "outside working hours",
+        "will reply when", "will respond when i return", "back on", "reach me after",
+        "do not monitor this", "this inbox is not monitored", "unattended",
     ]
     msg_lower = message.lower()
     return any(p in msg_lower for p in patterns)
@@ -1344,11 +1350,19 @@ _REFLECTIVE = (
 )
 
 
-def candidate_quality(body: str, cta: str, facts: list, category_slug: str = "") -> float:
-    """Fast, deterministic proxy for the judge rubric. Used to pre-filter and to
-    break ties / fall back when the LLM ranker is unavailable. Rewards a grounded
-    judge-visible number, a real CTA ending, a salutation and the right length;
-    punishes ungrounded numbers and reflective 'what's your plan?' endings."""
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def candidate_quality(body: str, cta: str, facts: list, category_slug: str = "",
+                      payload: dict = None, names: tuple = ()) -> float:
+    """Fast, deterministic proxy for the FIVE judge dims. Used to pick the best of
+    N candidates (zero extra latency). Each block maps to a rubric dimension:
+      specificity      -> grounded visible number / concrete offer-date-price
+      decision_quality -> ties to the trigger payload why-now + ONE single decision
+      merchant_fit     -> uses the merchant/customer name up front
+      engagement       -> ends on a low-friction ask, not a bare stat / reflective Q
+      category_fit     -> salutation, right length, clinical emoji rules
+    Hard-punishes ungrounded numbers (the top specificity penalty)."""
     if not body:
         return -1e9
     score = 0.0
@@ -1356,41 +1370,68 @@ def candidate_quality(body: str, cta: str, facts: list, category_slug: str = "")
     n = len(words)
     low = body.lower()
 
-    # Grounding: reward a number that IS in the facts, hard-punish ones that aren't
+    # ── specificity ──────────────────────────────────────────────────────────
     bad = ungrounded_numbers(body, facts)
-    score -= 7.0 * len(bad)
+    score -= 7.0 * len(bad)                      # fabricated number = worst failure
     factstr = " ".join(_visible_facts(facts))
     allowed = {d.replace(",", "") for d in re.findall(r"\d[\d,]*", factstr)}
     used = {d.replace(",", "") for d in re.findall(r"\d[\d,]*", body)}
     if used & allowed:
-        score += 4.0                       # cites a real, JUDGE-VISIBLE figure
+        score += 4.0                             # cites a real, JUDGE-VISIBLE figure
+    # a concrete price / date is specific even without a %
+    if re.search(r"₹\s*\d", body) or any(mo in low for mo in _MONTHS):
+        score += 1.5
 
-    # Ends on an ask, not a bare stat (drives decision_quality + engagement)
+    # ── decision_quality : tie to the trigger payload why-now + ONE decision ──
+    if payload:
+        pay_nums = {str(d).replace(",", "") for d in re.findall(r"\d[\d,]*", json.dumps(payload))}
+        pay_toks = {w for v in _flat_str_vals(payload) for w in re.findall(r"[A-Za-z]{4,}", str(v).lower())}
+        if used & pay_nums:
+            score += 3.0                         # message anchored on the WHY-NOW number
+        elif pay_toks and any(t in low for t in pay_toks):
+            score += 1.5                         # at least anchored on a payload entity
+    n_q = body.count("?")
+    if n_q > 1:
+        score -= 2.5 * (n_q - 1)                 # more than one ask muddies the decision
+    if any(m in low for m in (" either ", "option 1", "option a", "or would you prefer")):
+        score -= 2.5                             # menus reduce decision_quality
+
+    # ── merchant_fit : name used up front ────────────────────────────────────
+    head = low[:45]
+    if names and any(str(nm).lower() in head for nm in names if nm):
+        score += 2.0
+
+    # ── engagement : ends on an ask, not a bare stat / reflective question ────
     tail = body.rstrip()[-60:].lower()
     if body.rstrip().endswith("?") or any(k in tail for k in ("reply yes", "yes/no", "shall i", "want me", "should i", "confirm")):
         score += 3.0
     if cta in ("binary_yes_no", "binary_confirm_cancel", "multi_choice_slot"):
         score += 2.0
+    if any(p in low for p in _REFLECTIVE):
+        score -= 5.0
 
-    # Salutation / direct open (category_fit)
+    # ── category_fit : salutation, length, clinical emoji ────────────────────
     if body[:1].isupper() and not low.startswith(("hi ", "hello", "hey ", "dear ")):
         score += 1.5
-
-    # Length band — punchy WhatsApp
     if 12 <= n <= 46:
         score += 2.0
     elif n > 60:
         score -= 3.0
-
-    # Reflective / rhetorical endings kill engagement + decision_quality
-    if any(p in low for p in _REFLECTIVE):
-        score -= 5.0
-
-    # Clinical categories: emoji present = penalty
-    if category_slug in ("dentists", "pharmacies"):
-        if any(ord(c) > 0x2190 for c in body):
-            score -= 3.0
+    if category_slug in ("dentists", "pharmacies") and any(ord(c) > 0x2190 for c in body):
+        score -= 3.0
     return score
+
+
+def _flat_str_vals(obj):
+    """Yield short string/scalar leaf values from a nested payload (for entity match)."""
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from _flat_str_vals(v)
+    elif isinstance(obj, list):
+        for v in obj[:6]:
+            yield from _flat_str_vals(v)
+    elif isinstance(obj, (str, int, float)) and not isinstance(obj, bool):
+        yield obj
 
 
 _RANK_SYSTEM = """You are a strict evaluator for magicpin's merchant-growth WhatsApp messages.
@@ -1463,25 +1504,30 @@ def compose_message(
     lead_signal = pick_lead_signal(trigger, merchant, category)
     prompt      = build_compose_prompt(category, merchant, trigger, customer, conv_history, lead_signal)
     m_name = merchant.get("identity", {}).get("name", "")
+    owner  = merchant.get("identity", {}).get("owner_first_name", "")
+    cust_name = (customer or {}).get("identity", {}).get("name", "") if customer else ""
+    names  = tuple(x for x in (cust_name, owner, m_name) if x)
     category_slug = category.get("slug", "")
     lead_text = lead_signal.get("signal_text", "")
+    payload = trigger.get("payload", {})
     facts = collect_verified_facts(category, merchant, trigger, customer)
 
     # ── Generate N candidates concurrently ────────────────────────────────────
-    specs = (COMPOSE_CANDIDATES[:COMPOSE_N]
-             if (GROQ_API_KEYS and not _groq_disabled)
-             else [(GROQ_MODEL_COMPOSE, 0.0)])
+    base_specs = (COMPOSE_CANDIDATES[:COMPOSE_N]
+                  if (GROQ_API_KEYS and not _groq_disabled)
+                  else [(GROQ_MODEL_COMPOSE, 0.0)])
+    jobs = [(prompt, mdl, tmp) for mdl, tmp in base_specs]
     candidates: list[dict] = []
-    if len(specs) > 1:
-        with ThreadPoolExecutor(max_workers=len(specs)) as ex:
-            futs = [ex.submit(_gen_candidate, prompt, m_name, category_slug, lead_text, mdl, tmp)
-                    for mdl, tmp in specs]
+    if len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+            futs = [ex.submit(_gen_candidate, pr, m_name, category_slug, lead_text, mdl, tmp)
+                    for pr, mdl, tmp in jobs]
             for f in futs:
                 c = f.result()
                 if c:
                     candidates.append(c)
     else:
-        c = _gen_candidate(prompt, m_name, category_slug, lead_text, specs[0][0], specs[0][1])
+        c = _gen_candidate(jobs[0][0], m_name, category_slug, lead_text, jobs[0][1], jobs[0][2])
         if c:
             candidates.append(c)
 
@@ -1503,7 +1549,8 @@ def compose_message(
         best = pool[idx]
         print(f"[compose] ranker picked [{idx}] {best.get('model','?')}@{best.get('temp','?')}")
     else:
-        best = max(pool, key=lambda c: candidate_quality(c["body"], c.get("cta", ""), facts, category_slug))
+        best = max(pool, key=lambda c: candidate_quality(c["body"], c.get("cta", ""), facts,
+                                                          category_slug, payload, names))
         print(f"[compose] deterministic picked {best.get('model','?')}@{best.get('temp','?')}")
 
     body      = best.get("body", "").strip()
@@ -1579,6 +1626,7 @@ RULES:
 7. GROUNDING (critical): Every number/price/percentage/date you write MUST appear in VERIFIED FACTS, copied exactly. Facts tagged [context-only] are for YOUR framing only — NEVER quote their numbers to the merchant/customer; they read as fabricated. A wrong or invented number is worse than no number.
 8. ROLE AWARENESS: If FROM_ROLE is "customer", draft messages appropriately for a consumer (e.g. no P&L talks, just booking/offers). If "merchant", focus on business growth.
 9. NO INTERNAL JARGON: never leak internal labels ("PEER BENCH", "CUST AGG", "signal", "payload", trigger kinds) into the message.
+10. OFF-TOPIC: If the message is unrelated to this merchant's business (general knowledge, weather, sports, politics, personal chit-chat), do NOT answer the question. Briefly, politely decline and redirect to the business goal in one line, ending with a CTA. Never provide the off-topic information.
 
 OUTPUT JSON:
 {
@@ -1694,11 +1742,13 @@ def compose_reply(
         cid = customer.get("identity", {})
         cust_block = f"CUSTOMER : name={cid.get('name')} | lang_pref={cid.get('language_pref')} | slots_pref={customer.get('preferences', {}).get('preferred_slots')}\n"
 
-    # VERIFIED FACTS — same grounding discipline as compose. Judge-visible facts
-    # first; [context-only] tagged facts are framing-only (never quoted).
+    # VERIFIED FACTS — same grounding discipline as compose. For replies we show
+    # ONLY judge-visible facts (drop [context-only]) so the model can't even reach
+    # for peer/customer_aggregate concepts the judge can't verify.
     facts = collect_verified_facts(category, merchant, trigger or {}, customer)
-    facts_block = "VERIFIED FACTS (cite numbers ONLY from here; [context-only] = framing, never quote):\n"
-    facts_block += "\n".join(f"  - {f}" for f in facts) if facts else "  - (no numeric facts; anchor on offers/names/dates)"
+    vis_facts = _visible_facts(facts)
+    facts_block = "VERIFIED FACTS (cite numbers/facts ONLY from here, exactly as written):\n"
+    facts_block += "\n".join(f"  - {f}" for f in vis_facts) if vis_facts else "  - (no numeric facts; anchor on offers/names/dates)"
 
     prompt = f"""{REPLY_SYSTEM}
 
