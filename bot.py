@@ -1189,6 +1189,25 @@ def ungrounded_numbers(body: str, facts: list) -> list:
     return bad
 
 
+def strip_ungrounded_numbers(body: str, facts: list) -> str:
+    """Last-resort DETERMINISTIC grounding guarantee: physically remove any %/₹
+    figure not in the visible facts. Used when the LLM can't be asked to rewrite
+    (e.g. provider outage / spend-block → heuristic fallback). Ensures the bot
+    NEVER emits a fabricated number regardless of LLM availability."""
+    allowed = {d.replace(",", "") for d in re.findall(r"\d[\d,]*", " ".join(_visible_facts(facts)))}
+    def _pct_repl(m):
+        return "" if m.group(1).replace(",", "") not in allowed else m.group(0)
+    def _rs_repl(m):
+        return "" if m.group(1).replace(",", "") not in allowed else m.group(0)
+    body = re.sub(r"(\d[\d,]*)\s*%", _pct_repl, body)
+    body = re.sub(r"₹\s*(\d[\d,]*)", _rs_repl, body)
+    # tidy artifacts left by removal (dangling separators, doubled spaces)
+    body = re.sub(r"\s{2,}", " ", body)
+    body = re.sub(r"\s+([—\-–|,.])\s*\1*", r" ", body)
+    body = re.sub(r"[—\-–|]\s*\.", ".", body)
+    return body.strip(" —-–|,").strip()
+
+
 def _why_now_from_payload(payload: dict) -> str:
     """Generic 'why now' string from ANY trigger payload — the facts that make
     THIS the moment. Drives decision_quality (the judge scores whether the message
@@ -1579,6 +1598,13 @@ def compose_message(
         body = f"Quick update for {m_name or 'your business'} — {lead_signal.get('signal_text', 'we spotted a new trend')}. Reply YES to discuss."
         cta = "binary_yes_no"
 
+    # ── FINAL grounding GUARANTEE (deterministic, no LLM needed) ──────────────
+    # If any %/₹ figure is still ungrounded (e.g. the LLM was unavailable and we
+    # fell back to a heuristic that echoed the signal text), physically strip it.
+    # The bot must NEVER emit a fabricated number, even during a provider outage.
+    if ungrounded_numbers(body, facts):
+        body = strip_ungrounded_numbers(body, facts)
+
     send_as        = "merchant_on_behalf" if customer else "vera"
     suppression_key = trigger.get(
         "suppression_key",
@@ -1786,6 +1812,9 @@ Reply now as Vera. JSON only:"""
             hook = f"'{offers[0]}'" if offers else "your next step"
             nm   = f" {owner}" if owner else ""
             body = f"Got it{nm} — I can set up {hook} for you right now. Shall I go ahead? Reply YES."
+        # Final deterministic grounding guarantee (LLM-independent).
+        if ungrounded_numbers(body, facts):
+            body = strip_ungrounded_numbers(body, facts)
 
     return {
         "action":       action,
