@@ -665,10 +665,8 @@ COMPOSE_CANDIDATES = [
     ("llama-3.3-70b-versatile",                        0.0),
     ("meta-llama/llama-4-scout-17b-16e-instruct",      0.0),
     ("llama-3.1-8b-instant",                           0.0),
-    ("qwen/qwen3-32b",                                 0.0),
-    ("qwen/qwen3.6-27b",                               0.0),
 ]
-COMPOSE_N        = int(os.getenv("COMPOSE_N", "5"))
+COMPOSE_N        = int(os.getenv("COMPOSE_N", "3"))
 # Selection: DETERMINISTIC by default (the brief requires stable output for the
 # same input; an LLM ranker flip-flops between near-tied candidates and did not
 # beat the deterministic scorer). The rubric-aligned LLM ranker remains available
