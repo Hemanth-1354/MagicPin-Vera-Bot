@@ -344,10 +344,7 @@ def pick_lead_signal(trigger: dict, merchant: dict, category: dict) -> dict:
                 sig = f"Strong week: {views} views, {calls} calls last 30d"
         return {
             "signal_text": sig,
-            # Anchor on the momentum itself (the payload delta is judge-visible);
-            # do NOT cite retention — customer_aggregate is invisible to the judge
-            # and reads as fabricated.
-            "anchor":      "Use the momentum to lock in regulars with one offer/post",
+            "anchor":      f"Retention {round(retention*100)}% — use the momentum to lock in regulars" if retention else "Use the momentum to lock in regulars",
             "actionable":  "Convert it: push one specific offer/post to capture the intent while it's warm",
             "hook":        f"Momentum is live for {owner or m_name} — here's the next move",
             "lever":       "social proof + momentum",
@@ -554,6 +551,24 @@ def pick_lead_signal(trigger: dict, merchant: dict, category: dict) -> dict:
             "cta_type":    "binary_yes_no"
         }
 
+    # ── ACTIVE PLANNING INTENT (merchant explicitly asked for something) ──────
+    if kind in ("active_planning_intent", "wedding_package_followup", "corporate_thali_planning"):
+        topic    = payload.get("intent_topic", "") or payload.get("topic", "")
+        last_msg = payload.get("merchant_last_message", "")
+        offer_str = offers[0]["title"] if offers else ""
+        return {
+            "signal_text": f"Merchant asked about: {topic or last_msg[:60]}",
+            "anchor":      f"Their words: \"{last_msg}\"" if last_msg else "",
+            # Offer to draft, but do NOT invent prices/durations — propose to build it
+            # and ask ONE concrete question, referencing only the real offer if any.
+            "actionable":  (f"Offer to draft the {topic or 'plan'} and ask the ONE detail you need to start"
+                            + (f" (can anchor on their real offer {offer_str})" if offer_str else "")
+                            + ". Invent no prices or numbers not in the facts."),
+            "hook":        f"{owner or m_name} asked for this — move straight to building it, don't re-qualify",
+            "lever":       "effort externalization (I'll draft it) + single confirm CTA",
+            "cta_type":    "binary_yes_no"
+        }
+
     # ── GENERIC FALLBACK ──────────────────────────────────────────────────────
     # Anchor on the real offer (safest specificity) and propose to draft the next
     # step with a binary CTA. Do NOT force a delta % here — several fall-through
@@ -619,6 +634,17 @@ for _k in ["GROQ_API_KEY_1pd", "GROQ_API_KEY_2pd", "GROQ_API_KEY_3pd", "GROQ_API
 
 GROQ_MODEL_COMPOSE = os.getenv("GROQ_MODEL_COMPOSE", "llama-3.3-70b-versatile")
 GROQ_MODEL_REPLY   = os.getenv("GROQ_MODEL_REPLY", "llama-3.1-8b-instant")
+
+# Best-of-N candidate generation (paid Groq keys → run several in parallel and
+# keep the highest-quality, grounded draft). Two strong composers at two temps.
+# The bake-off ranked: llama-4-scout-17b ≈ llama-3.3-70b >> gpt-oss/qwen (format).
+COMPOSE_CANDIDATES = [
+    ("meta-llama/llama-4-scout-17b-16e-instruct", 0.2),
+    ("llama-3.3-70b-versatile",                    0.2),
+    ("meta-llama/llama-4-scout-17b-16e-instruct", 0.6),
+    ("llama-3.3-70b-versatile",                    0.6),
+]
+COMPOSE_N = int(os.getenv("COMPOSE_N", "4"))
 GROQ_BASE_URL      = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_COOLDOWN_S    = 30
 _groq_key_429_at: dict[int, float] = {}
@@ -744,13 +770,13 @@ def call_groq(prompt: str, model: str, temperature: float = 0.0, timeout: int = 
     n   = len(GROQ_API_KEYS)
     now = time.time()
     available = [i for i in range(n) if now - _groq_key_429_at.get(i, 0) > GROQ_COOLDOWN_S]
-    
+
     if not available:
         # If all in cooldown, pick the one that cools down soonest
         available = sorted(range(n), key=lambda i: _groq_key_429_at.get(i, 0))
 
     system, user = _split_prompt(prompt)
-    
+
     for key_idx in available:
         key = GROQ_API_KEYS[key_idx]
         try:
@@ -1512,17 +1538,8 @@ def compose_message(
     if cta not in valid_ctas:
         cta = lead_signal.get("cta_type", "open_ended")
 
-    body = re.sub(r'https?://\S+', '', body).strip()
-    
-    # Strip emojis for clinical categories (dentists/pharmacies)
-    if category_slug in ("dentists", "pharmacies"):
-        # Very strict emoji stripping: anything outside ASCII/standard punctuation
-        body = "".join(c for c in body if ord(c) < 128 or c in "₹")
-        body = body.replace("  ", " ").strip()
-
     if not body:
-        m_name = merchant.get("identity", {}).get("name", "Merchant")
-        body = f"Quick update for {m_name} — {lead_signal.get('signal_text', 'we spotted a new trend')}. Reply YES to discuss."
+        body = f"Quick update for {m_name or 'your business'} — {lead_signal.get('signal_text', 'we spotted a new trend')}. Reply YES to discuss."
         cta = "binary_yes_no"
 
     send_as        = "merchant_on_behalf" if customer else "vera"
